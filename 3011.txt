@@ -1,0 +1,732 @@
+Ниже все файлы с аудитом целиком. HelpWindow.*, HelpDialog.ui, обёртки плагинов и Qt-часть HelpManager.cmake не менялись, кроме двух строк в cmake.
+Структура extra\HelpManager\core\:
+HelpManager.h      (обновлён)
+HelpManager.cpp    (обновлён)
+HelpAudit.h        (новый)
+HelpAudit.cpp      (новый)
+HelpWindow.h/.cpp, HelpDialog.ui  (без изменений)
+
+core/HelpManager.h
+#ifndef HELPMANAGER_H
+#define HELPMANAGER_H
+
+#include <QObject>
+#include <QString>
+#include <QMap>
+#include <QPointer>
+#include <QPoint>
+#include <QUrl>
+#include <QTextBrowser>
+#include <QHelpEngine>
+
+class QAction;
+class QWidget;
+class QEvent;
+class HelpWindow;
+
+enum class HelpHit { Direct, Inherited, None };
+
+struct HelpResolve {
+    QString page;        // найденная страница (пусто, если не найдена)
+    QString matchedKey;  // ключ из help_map.json
+    HelpHit hit = HelpHit::None;
+};
+
+class HelpBrowser : public QTextBrowser {
+    Q_OBJECT
+public:
+    HelpBrowser(QHelpEngine* engine, QWidget* parent = nullptr)
+        : QTextBrowser(parent), m_engine(engine) {}
+
+protected:
+    QVariant loadResource(int type, const QUrl& name) override {
+        if (name.scheme() == QLatin1String("qthelp"))
+            return m_engine->fileData(name);
+        return QTextBrowser::loadResource(type, name);
+    }
+private:
+    QHelpEngine* m_engine;
+};
+
+class HelpManager : public QObject
+{
+    Q_OBJECT
+public:
+    static HelpManager& instance();
+
+    // Ищет help.qch (bin/help рядом с exe, затем путь сборки), читает карту
+    // из qrc продукта и запускает справочный движок.
+    bool startDefault(const QString& mapResource);
+
+    QString helpNamespace() const { return m_namespace; }
+    QHelpEngine* engine() const { return m_helpEngine; }
+    const QMap<QString, QString>& helpMap() const { return m_helpMap; }
+
+    void setUseEmbeddedViewer(bool on) { m_useEmbeddedViewer = on; }
+    void setAllowExternalUrls(bool on) { m_allowExternalUrls = on; }
+
+    // Единая логика поиска страницы: на ней работают и F1, и аудит
+    HelpResolve resolve(QObject* obj) const;
+    QUrl pageUrl(const QString& page) const;
+
+    void openHelp(const QString& urlSource);
+    void openHelpForKey(const QString& key);
+    void showHelpForObject(QObject* obj);
+    void dumpMappings() const;
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* event) override;
+
+private:
+    explicit HelpManager(QObject* parent = nullptr);
+    void initialize();
+    void loadSitemap();
+    void printHierarchy(QObject* obj) const;
+    QAction* actionAt(QWidget* widget, const QPoint& globalPos);
+
+    QString m_qchPath;
+    QString m_namespace;
+    QString m_mapResource;
+    QMap<QString, QString> m_helpMap;
+    bool m_useEmbeddedViewer = true;
+    bool m_allowExternalUrls = false;
+    bool m_started = false;
+
+    QHelpEngine* m_helpEngine = nullptr;
+    QPointer<HelpWindow> m_helpWindow;
+};
+
+#endif // HELPMANAGER_H
+
+core/HelpManager.cpp
+#include "HelpManager.h"
+#include "HelpWindow.h"
+#include "HelpAudit.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCoreApplication>
+#include <QCursor>
+#include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QKeyEvent>
+#include <QLibraryInfo>
+#include <QMenu>
+#include <QMessageBox>
+#include <QStandardPaths>
+#include <QToolBar>
+#include <QToolButton>
+#include <QTranslator>
+#include <QHelpSearchEngine>
+
+HelpManager& HelpManager::instance()
+{
+    static HelpManager inst;
+    return inst;
+}
+
+HelpManager::HelpManager(QObject* parent)
+    : QObject(parent)
+{
+}
+
+bool HelpManager::startDefault(const QString& mapResource)
+{
+    if (m_started) return true;
+
+    QStringList candidates;
+    candidates << QCoreApplication::applicationDirPath() + "/help/help.qch";
+#ifdef HELP_QCH_DEV_PATH
+    candidates << QString::fromUtf8(HELP_QCH_DEV_PATH);
+#endif
+
+    m_qchPath.clear();
+    for (const QString& p : candidates) {
+        if (QFile::exists(p)) { m_qchPath = p; break; }
+    }
+    if (m_qchPath.isEmpty()) {
+        qWarning() << "HelpManager: help.qch not found. Searched:" << candidates;
+        return false;
+    }
+
+    m_mapResource = mapResource;
+    initialize();
+    m_started = (m_helpEngine != nullptr);
+    return m_started;
+}
+
+void HelpManager::initialize()
+{
+    static QTranslator qtTranslator;
+    static QTranslator qtBaseTranslator;
+    const QString trPath = QLibraryInfo::location(QLibraryInfo::TranslationsPath);
+
+    if (qtTranslator.load(":/Translations/qt_help_ru.qm") ||
+        qtTranslator.load("qt_help_ru.qm", trPath))
+        qApp->installTranslator(&qtTranslator);
+    if (qtBaseTranslator.load(":/Translations/qtbase_ru.qm") ||
+        qtBaseTranslator.load("qtbase_ru.qm", trPath))
+        qApp->installTranslator(&qtBaseTranslator);
+
+    // namespace записан в самом qch (тег <namespace> в help.qhp)
+    m_namespace = QHelpEngineCore::namespaceName(m_qchPath);
+    if (m_namespace.isEmpty()) {
+        qWarning() << "HelpManager: cannot read namespace from" << m_qchPath;
+        return;
+    }
+
+    // .qhc - собственная база движка (регистрации и поисковый индекс).
+    // qch никуда не копируется, регистрируется по месту.
+    const QString dataDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                            + "/help";
+    QDir().mkpath(dataDir);
+    const QString qhcPath = dataDir + "/help_engine.qhc";
+
+    m_helpEngine = new QHelpEngine(qhcPath, this);
+    if (!m_helpEngine->setupData()) {
+        // база повреждена - пересоздаём
+        delete m_helpEngine;
+        QFile::remove(qhcPath);
+        m_helpEngine = new QHelpEngine(qhcPath, this);
+        if (!m_helpEngine->setupData()) {
+            qWarning() << "HelpManager: setupData failed:" << m_helpEngine->error();
+            delete m_helpEngine;
+            m_helpEngine = nullptr;
+            return;
+        }
+    }
+
+    // путь к qch мог измениться между сборками - перерегистрируем всё
+    const QStringList registered = m_helpEngine->registeredDocumentations();
+    for (const QString& ns : registered)
+        m_helpEngine->unregisterDocumentation(ns);
+
+    if (!m_helpEngine->registerDocumentation(m_qchPath)) {
+        qWarning() << "HelpManager: registerDocumentation failed:"
+                   << m_qchPath << m_helpEngine->error();
+        return;
+    }
+    m_helpEngine->setupData();   // обновить дерево содержания
+
+    m_helpEngine->searchEngine()->reindexDocumentation();
+
+    qApp->installEventFilter(this);
+    loadSitemap();
+}
+
+void HelpManager::loadSitemap()
+{
+    m_helpMap.clear();
+    QFile file(m_mapResource);
+    if (!file.open(QIODevice::ReadOnly)) {
+        qWarning() << "HelpManager: help map not found in resources:" << m_mapResource;
+        return;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (doc.isNull()) return;
+
+    const QJsonObject mapObj = doc.object().value("map").toObject();
+    for (auto it = mapObj.begin(); it != mapObj.end(); ++it)
+        m_helpMap.insert(it.key(), it.value().toString());
+}
+
+QUrl HelpManager::pageUrl(const QString& page) const
+{
+    // якорь (#...) отделяем до подмены имени файла
+    const QUrl src(page, QUrl::TolerantMode);
+    QString file = src.path();
+    if (!file.endsWith("_print.html"))
+        file = file.endsWith(".html") ? file.left(file.size() - 5) + "_print.html"
+                                      : file + "_print.html";
+    QUrl url;
+    url.setScheme("qthelp");
+    url.setHost(m_namespace);
+    url.setPath("/doc/" + file);
+    if (src.hasFragment()) url.setFragment(src.fragment());
+    return url;
+}
+
+void HelpManager::openHelp(const QString& urlSource)
+{
+    if (!m_helpEngine) return;
+
+    const QUrl url = pageUrl(urlSource);
+
+    if (m_helpWindow) {
+        m_helpWindow->setSource(url);
+        m_helpWindow->activateWindow();
+        m_helpWindow->raise();
+        return;
+    }
+    m_helpWindow = new HelpWindow(m_helpEngine);
+    m_helpWindow->setAttribute(Qt::WA_DeleteOnClose);
+    m_helpWindow->show();
+    m_helpWindow->setSource(url);
+}
+
+HelpResolve HelpManager::resolve(QObject* obj) const
+{
+    HelpResolve r;
+    int level = 0;
+
+    for (QObject* cur = obj; cur; ++level) {
+        // direct=true: ключ относится именно к самому элементу
+        auto found = [&](const QString& key, bool direct) -> bool {
+            if (key.isEmpty() || !m_helpMap.contains(key)) return false;
+            r.page = m_helpMap.value(key);
+            r.matchedKey = key;
+            r.hit = (level == 0 && direct) ? HelpHit::Direct : HelpHit::Inherited;
+            return true;
+        };
+
+        const QString objName = cur->objectName();
+        const QString id = objName.isEmpty()
+            ? QString::fromLatin1(cur->metaObject()->className()) : objName;
+
+        if (found(cur->property("helpKey").toString(), true)) return r;
+
+        if (QAction* a = qobject_cast<QAction*>(cur))
+            if (found(a->text().remove('&').trimmed(), true)) return r;
+
+        if (cur->isWidgetType()) {
+            QWidget* w = static_cast<QWidget*>(cur)->window();
+            if (w && found(w->windowTitle(), false)) return r;
+        }
+
+        QObject* parentObj = cur->isWidgetType()
+            ? static_cast<QObject*>(static_cast<QWidget*>(cur)->parentWidget())
+            : cur->parent();
+        if (parentObj) {
+            const QString pid = parentObj->objectName().isEmpty()
+                ? QString::fromLatin1(parentObj->metaObject()->className())
+                : parentObj->objectName();
+            if (found(pid + "/" + id, true)) return r;
+        }
+
+        if (found(id, !objName.isEmpty())) return r;
+
+        for (const QMetaObject* m = cur->metaObject(); m; m = m->superClass())
+            if (found(QString::fromLatin1(m->className()), false)) return r;
+
+        cur = parentObj;
+    }
+    return r;
+}
+
+void HelpManager::showHelpForObject(QObject* obj)
+{
+    if (!obj) return;
+    const HelpResolve r = resolve(obj);
+    HelpAudit::logPress(*this, obj, r);   // пишет в журнал, если он включён
+    openHelp(r.page.isEmpty() ? QString("index_print.html") : r.page);
+}
+
+void HelpManager::printHierarchy(QObject* obj) const
+{
+    if (!obj) return;
+    QStringList hierarchy;
+    QObject* current = obj;
+    while (current) {
+        const QString name = current->objectName().isEmpty()
+                                 ? QString("<no name>") : current->objectName();
+        hierarchy.prepend(QString("%1[%2]")
+                              .arg(QString::fromLatin1(current->metaObject()->className()), name));
+        if (QWidget* w = qobject_cast<QWidget*>(current)) current = w->parentWidget();
+        else current = current->parent();
+    }
+    qDebug().noquote() << "Help hierarchy:" << hierarchy.join(" > ");
+}
+
+bool HelpManager::eventFilter(QObject* obj, QEvent* event)
+{
+    if (event->type() == QEvent::KeyPress) {
+        QKeyEvent* ke = static_cast<QKeyEvent*>(event);
+        const bool ctrlShift = (ke->modifiers() & Qt::ControlModifier) &&
+                               (ke->modifiers() & Qt::ShiftModifier);
+
+        // Ctrl+Shift+F1: аудит покрытия
+        if (ke->key() == Qt::Key_F1 && ctrlShift) {
+            HelpAudit::runInteractive(*this);
+            return true;
+        }
+
+        // Ctrl+Shift+F2: включить/выключить журнал нажатий F1
+        if (ke->key() == Qt::Key_F2 && ctrlShift) {
+            const bool on = !HelpAudit::journalEnabled();
+            HelpAudit::setJournalEnabled(on);
+            QMessageBox::information(nullptr, QString::fromUtf8("Журнал F1"),
+                on ? QString::fromUtf8("Журнал включён:\n") + HelpAudit::journalPath()
+                   : QString::fromUtf8("Журнал выключен.\n\n") + HelpAudit::journalSummary());
+            return true;
+        }
+
+        if (ke->key() == Qt::Key_F1) {
+            QWidget* widgetAtMouse = QApplication::widgetAt(QCursor::pos());
+            QObject* target = nullptr;
+            if (widgetAtMouse) {
+                QAction* action = actionAt(widgetAtMouse, QCursor::pos());
+                target = action ? static_cast<QObject*>(action)
+                                : static_cast<QObject*>(widgetAtMouse);
+            } else {
+                target = QApplication::focusWidget();
+            }
+            if (target) {
+                printHierarchy(target);
+                showHelpForObject(target);
+                return true;
+            }
+        }
+    }
+    return QObject::eventFilter(obj, event);
+}
+
+QAction* HelpManager::actionAt(QWidget* widget, const QPoint& globalPos)
+{
+    if (!widget) return nullptr;
+    const QPoint localPos = widget->mapFromGlobal(globalPos);
+    if (QMenu* menu = qobject_cast<QMenu*>(widget))
+        return menu->actionAt(localPos);
+    if (QToolBar* toolbar = qobject_cast<QToolBar*>(widget)) {
+        if (QAction* act = toolbar->actionAt(localPos)) return act;
+        for (QAction* action : toolbar->actions())
+            if (toolbar->actionGeometry(action).contains(localPos))
+                return action;
+    }
+    if (QToolButton* btn = qobject_cast<QToolButton*>(widget))
+        return btn->defaultAction();
+    return nullptr;
+}
+
+void HelpManager::openHelpForKey(const QString& key)
+{
+    if (m_helpMap.contains(key)) openHelp(m_helpMap.value(key));
+}
+
+void HelpManager::dumpMappings() const
+{
+    for (auto it = m_helpMap.begin(); it != m_helpMap.end(); ++it)
+        qDebug() << it.key() << "->" << it.value();
+}
+
+core/HelpAudit.h
+#ifndef HELPAUDIT_H
+#define HELPAUDIT_H
+
+#include <QString>
+#include "HelpManager.h"   // HelpResolve
+
+class QObject;
+
+class HelpAudit
+{
+public:
+    // ---- аудит покрытия (по созданным окнам) ----
+    // Считает покрытие и пишет CSV. Возвращает false, если файл не записан.
+    static bool run(const HelpManager& hm, const QString& csvPath,
+                    QString* summary = nullptr);
+
+    // Пишет CSV в AppData и показывает итог окном.
+    static void runInteractive(const HelpManager& hm);
+
+    // ---- журнал нажатий F1 ----
+    static bool journalEnabled();
+    static void setJournalEnabled(bool on);
+    static QString journalPath();
+    static void logPress(const HelpManager& hm, QObject* target, const HelpResolve& r);
+    static QString journalSummary();
+};
+
+#endif // HELPAUDIT_H
+
+core/HelpAudit.cpp
+#include "HelpAudit.h"
+#include "HelpManager.h"
+#include "HelpWindow.h"
+
+#include <QAbstractButton>
+#include <QAction>
+#include <QApplication>
+#include <QDateTime>
+#include <QDebug>
+#include <QDialog>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHelpEngine>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QSet>
+#include <QStandardPaths>
+#include <QTextStream>
+#include <QToolButton>
+
+namespace {
+
+// журнал включается переменной окружения HELP_F1_LOG или Ctrl+Shift+F2
+bool g_journal = qEnvironmentVariableIsSet("HELP_F1_LOG");
+
+// значение для CSV: без переводов строк и разделителя ';', кавычки удвоены
+QString csv(QString s)
+{
+    s = s.simplified();
+    s.replace(';', ',');
+    s.replace('"', "\"\"");
+    return '"' + s + '"';
+}
+
+struct Item {
+    QObject* obj;
+    QString type, text, window;
+};
+
+// Окна, команды и кнопки из уже созданных виджетов
+QList<Item> collectItems()
+{
+    QList<Item> items;
+    QSet<QObject*> seen;
+
+    for (QWidget* w : QApplication::allWidgets()) {
+        if (!w->window() || qobject_cast<HelpWindow*>(w->window())) continue;
+        const QString win = w->window()->windowTitle();
+
+        if (w->isWindow() && (qobject_cast<QDialog*>(w) || qobject_cast<QMainWindow*>(w)))
+            items.append({w, "Window", w->windowTitle(), win});
+
+        for (QAction* a : w->actions()) {
+            const QString t = a->text().remove('&').trimmed();
+            if (a->isSeparator() || t.isEmpty() || seen.contains(a)) continue;
+            seen.insert(a);
+            items.append({a, "Action", t, win});
+        }
+
+        if (auto* b = qobject_cast<QAbstractButton*>(w)) {
+            auto* tb = qobject_cast<QToolButton*>(w);
+            const QString t = b->text().remove('&').trimmed();
+            if (!t.isEmpty() && !(tb && tb->defaultAction()))
+                items.append({b, "Button", t, win});
+        }
+    }
+    return items;
+}
+
+QString elementText(QObject* o)
+{
+    if (auto* a = qobject_cast<QAction*>(o)) return a->text().remove('&').trimmed();
+    if (auto* b = qobject_cast<QAbstractButton*>(o)) return b->text().remove('&').trimmed();
+    if (auto* w = qobject_cast<QWidget*>(o)) return w->windowTitle();
+    return QString();
+}
+
+QString chain(QObject* o)
+{
+    QStringList parts;
+    while (o) {
+        parts.prepend(QString("%1[%2]").arg(QString::fromLatin1(o->metaObject()->className()),
+                                            o->objectName()));
+        o = o->isWidgetType() ? static_cast<QObject*>(static_cast<QWidget*>(o)->parentWidget())
+                              : o->parent();
+    }
+    return parts.join(" > ");
+}
+
+QString pct(int n, int total)
+{
+    return total ? QString::number(100.0 * n / total, 'f', 1) : QString("0");
+}
+
+} // namespace
+
+// =====================================================================
+// Аудит покрытия
+// =====================================================================
+bool HelpAudit::run(const HelpManager& hm, const QString& csvPath, QString* summary)
+{
+    QHelpEngine* engine = hm.engine();
+    if (!engine) return false;
+
+    QDir().mkpath(QFileInfo(csvPath).absolutePath());
+    QFile f(csvPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    QTextStream out(&f);
+    out.setCodec("UTF-8");
+    out.setGenerateByteOrderMark(true);   // Excel откроет в UTF-8
+    out << "Type;Class;ObjectName;Text;Window;Status;Key;Page;PageExists\n";
+
+    const QList<Item> items = collectItems();
+    int direct = 0, inherited = 0, none = 0;
+
+    for (const Item& it : items) {
+        const HelpResolve r = hm.resolve(it.obj);
+        QString status = "NONE";
+        if (r.hit == HelpHit::Direct)         { status = "DIRECT";    ++direct; }
+        else if (r.hit == HelpHit::Inherited) { status = "INHERITED"; ++inherited; }
+        else ++none;
+
+        QString exists;
+        if (!r.page.isEmpty())
+            exists = engine->findFile(hm.pageUrl(r.page)).isValid() ? "yes" : "NO";
+
+        out << it.type << ';'
+            << csv(QString::fromLatin1(it.obj->metaObject()->className())) << ';'
+            << csv(it.obj->objectName()) << ';' << csv(it.text) << ';'
+            << csv(it.window) << ';' << status << ';'
+            << csv(r.matchedKey) << ';' << csv(r.page) << ';' << exists << '\n';
+    }
+
+    // ссылки карты на несуществующие страницы
+    QSet<QString> referenced;
+    int brokenMap = 0;
+    const auto& map = hm.helpMap();
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        const QUrl u = hm.pageUrl(it.value());
+        referenced.insert(u.path());
+        if (!engine->findFile(u).isValid()) {
+            ++brokenMap;
+            out << "BROKEN_LINK;;;" << csv(it.key()) << ";;;" << csv(it.key())
+                << ';' << csv(it.value()) << ";NO\n";
+        }
+    }
+
+    // страницы qch, на которые не ссылается ни один ключ
+    int orphans = 0;
+    const QList<QUrl> files = engine->files(hm.helpNamespace(), QStringList(), "html");
+    for (const QUrl& u : files) {
+        if (!u.path().endsWith("_print.html") || referenced.contains(u.path())) continue;
+        ++orphans;
+        out << "ORPHAN_PAGE;;;;;;;" << csv(u.path()) << ";yes\n";
+    }
+    f.close();
+
+    const int total = items.size();
+    const QString s = QString::fromUtf8(
+        "Элементов проверено: %1\n"
+        "Прямое попадание: %2 (%3%)\n"
+        "Через иерархию: %4 (%5%)\n"
+        "Не покрыто: %6 (%7%)\n"
+        "Битых ссылок в карте: %8\n"
+        "Страниц без ссылок из карты: %9\n"
+        "Файл: %10")
+        .arg(total).arg(direct).arg(pct(direct, total))
+        .arg(inherited).arg(pct(inherited, total))
+        .arg(none).arg(pct(none, total))
+        .arg(brokenMap).arg(orphans).arg(csvPath);
+
+    qInfo().noquote() << s;
+    if (summary) *summary = s;
+    return true;
+}
+
+void HelpAudit::runInteractive(const HelpManager& hm)
+{
+    const QString path =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + "/help/help_audit_"
+        + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".csv";
+
+    QString summary;
+    if (run(hm, path, &summary))
+        QMessageBox::information(nullptr, QString::fromUtf8("Аудит справки"), summary);
+    else
+        QMessageBox::warning(nullptr, QString::fromUtf8("Аудит справки"),
+                             QString::fromUtf8("Не удалось выполнить аудит: %1").arg(path));
+}
+
+// =====================================================================
+// Журнал нажатий F1
+// =====================================================================
+bool HelpAudit::journalEnabled() { return g_journal; }
+void HelpAudit::setJournalEnabled(bool on) { g_journal = on; }
+
+QString HelpAudit::journalPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+           + "/help/help_f1_log.csv";
+}
+
+void HelpAudit::logPress(const HelpManager& hm, QObject* target, const HelpResolve& r)
+{
+    if (!g_journal || !target) return;
+
+    const QString path = journalPath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    const bool isNew = !f.exists() || f.size() == 0;
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) return;
+
+    QTextStream out(&f);
+    out.setCodec("UTF-8");
+    if (isNew) {
+        out.setGenerateByteOrderMark(true);
+        out << "Time;Status;Class;ObjectName;Text;Window;Key;Page;PageExists;Hierarchy\n";
+    }
+
+    const char* status = r.hit == HelpHit::Direct ? "DIRECT"
+                       : r.hit == HelpHit::Inherited ? "INHERITED" : "NONE";
+    const QString page = r.page.isEmpty() ? QString("index_print.html") : r.page;
+    const bool exists = hm.engine() && hm.engine()->findFile(hm.pageUrl(page)).isValid();
+    QWidget* w = qobject_cast<QWidget*>(target);
+
+    out << QDateTime::currentDateTime().toString(Qt::ISODate) << ';' << status << ';'
+        << csv(QString::fromLatin1(target->metaObject()->className())) << ';'
+        << csv(target->objectName()) << ';' << csv(elementText(target)) << ';'
+        << csv(w && w->window() ? w->window()->windowTitle() : QString()) << ';'
+        << csv(r.matchedKey) << ';' << csv(page) << ';'
+        << (exists ? "yes" : "NO") << ';' << csv(chain(target)) << '\n';
+}
+
+QString HelpAudit::journalSummary()
+{
+    QFile f(journalPath());
+    if (!f.open(QIODevice::ReadOnly)) return QString::fromUtf8("Журнал пуст");
+
+    int direct = 0, inherited = 0, none = 0, broken = 0;
+    QTextStream in(&f);
+    in.setCodec("UTF-8");
+    in.readLine();   // заголовок
+    while (!in.atEnd()) {
+        const QStringList c = in.readLine().split(';');
+        if (c.size() < 2) continue;
+        if (c[1] == "DIRECT") ++direct;
+        else if (c[1] == "INHERITED") ++inherited;
+        else ++none;
+        if (c.size() > 8 && c[8] == "NO") ++broken;
+    }
+    const int total = direct + inherited + none;
+    return QString::fromUtf8(
+        "Нажатий F1 в журнале: %1\n"
+        "Прямое попадание: %2 (%3%)\n"
+        "Через иерархию: %4 (%5%)\n"
+        "Запасная страница: %6 (%7%)\n"
+        "Переходов на отсутствующую страницу: %8")
+        .arg(total).arg(direct).arg(pct(direct, total))
+        .arg(inherited).arg(pct(inherited, total))
+        .arg(none).arg(pct(none, total)).arg(broken);
+}
+
+HelpManager.cmake: что изменить
+В add_library(${TARGET} SHARED ...) добавьте две строки:
+    add_library(${TARGET} SHARED
+        ${_core}/HelpManager.h
+        ${_core}/HelpManager.cpp
+        ${_core}/HelpAudit.h
+        ${_core}/HelpAudit.cpp
+        ${_core}/HelpWindow.h
+        ${_core}/HelpWindow.cpp
+        ${_core}/HelpDialog.ui
+        ${_plugin_src}
+        ${_qrc_srcs})
+
+Горячие клавиши
+Клавиши	Действие
+F1	Справка по элементу под курсором
+Ctrl+Shift+F1	Аудит покрытия: окно с итогом и CSV в AppData/<продукт>/help/
+Ctrl+Shift+F2	Включить или выключить журнал нажатий F1, при выключении показывается итог
+Журнал можно включить и без клавиш, переменной окружения HELP_F1_LOG=1.
+Что изменено по сравнению с прошлой версией
+	•	В csv() добавлена замена ; на , и simplified(). Иначе точка с запятой в тексте кнопки сломала бы колонки и подсчёт в journalSummary().
+	•	Хелпер clean() из прошлого варианта объединён с csv(): теперь одна функция на аудит и журнал.
+	•	В eventFilter проверка Ctrl+Shift+F1 стоит раньше обычного F1, иначе F1 с модификаторами открыл бы справку.
+Аудит и журнал не меняют поведение F1 для пользователя. Если их нужно убрать из релиза, достаточно удалить HelpAudit.* из cmake и три строки в HelpManager.cpp (include, logPress и два блока Ctrl+Shift).
